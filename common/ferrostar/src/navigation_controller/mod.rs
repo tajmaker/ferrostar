@@ -151,52 +151,7 @@ impl Navigator for NavigationController {
             annotation_json,
         };
 
-        let deviation = self
-            .config
-            .route_deviation_tracking
-            .check_route_deviation(&self.route, &initial_trip_state);
-
-        let trip_state = if let TripState::Navigating {
-            current_step_geometry_index,
-            user_location,
-            snapped_user_location,
-            remaining_steps,
-            remaining_waypoints,
-            progress,
-            summary,
-            visual_instruction,
-            spoken_instruction,
-            annotation_json,
-            ..
-        } = initial_trip_state
-        {
-            // If the user starts completely off the route, suppress instructions for the
-            // same reason as in `create_intermediate_trip_state`: the snap-derived distance
-            // to the next maneuver is geometrically unsound, so any countdown surfaced
-            // from it would mislead the user. `OffStepOnRoute` is intentionally not
-            // suppressed here — the user is still on the route polyline (just on a future
-            // step), and the step-advance flow will reconcile shortly.
-            let (visual_instruction, spoken_instruction) = if deviation.is_completely_off_route() {
-                (None, None)
-            } else {
-                (visual_instruction, spoken_instruction)
-            };
-            TripState::Navigating {
-                current_step_geometry_index,
-                user_location,
-                snapped_user_location,
-                remaining_steps,
-                remaining_waypoints,
-                progress,
-                summary,
-                deviation, // Use the newly calculated deviation
-                visual_instruction,
-                spoken_instruction,
-                annotation_json,
-            }
-        } else {
-            unreachable!("initial_trip_state should always be Navigating variant")
-        };
+        let trip_state = self.apply_route_deviation(initial_trip_state, None);
 
         let next_advance = Arc::clone(&self.config.step_advance_condition);
         NavState::new(trip_state, next_advance)
@@ -245,7 +200,7 @@ impl Navigator for NavigationController {
                             current_step,
                             remaining_steps,
                             remaining_waypoints,
-                            deviation,
+                            Some(deviation),
                         );
 
                         // Reset condition state on every step advance. Auto-advance gets a fresh
@@ -315,11 +270,6 @@ impl NavigationController {
                     WaypointAdvanceResult::Changed(new_waypoints) => new_waypoints,
                 };
 
-                let deviation = self
-                    .config
-                    .route_deviation_tracking
-                    .check_route_deviation(&self.route, &state.trip_state());
-
                 let is_arriving = remaining_steps.len() <= 2;
                 let intermediate_trip_state = self.create_intermediate_trip_state(
                     state.trip_state(),
@@ -327,7 +277,7 @@ impl NavigationController {
                     current_step,
                     remaining_steps,
                     remaining_waypoints,
-                    deviation,
+                    None,
                 );
 
                 // Get the step advance condition result.
@@ -375,6 +325,8 @@ impl NavigationController {
     /// - `current_step`: The current route step.
     /// - `remaining_steps`: The remaining route steps.
     /// - `remaining_waypoints`: The remaining waypoints.
+    /// - `known_deviation`: The already evaluated deviation when advancing without a new GPS fix.
+    ///   Otherwise, evaluate deviation from the updated trip state before step conditions run.
     ///
     /// Returns:
     /// - `TripState`: The intermediate trip state.
@@ -385,13 +337,14 @@ impl NavigationController {
         current_step: RouteStep,
         remaining_steps: Vec<RouteStep>,
         remaining_waypoints: Vec<Waypoint>,
-        deviation: RouteDeviation,
+        known_deviation: Option<RouteDeviation>,
     ) -> TripState {
         match trip_state {
             TripState::Navigating {
                 user_location: previous_user_location,
                 snapped_user_location: previous_snapped_user_location,
                 summary: previous_summary,
+                deviation: previous_deviation,
                 ..
             } => {
                 // Find the nearest point on the route line
@@ -413,36 +366,17 @@ impl NavigationController {
                     &remaining_steps,
                 );
 
-                // Visual + spoken instructions are derived from the *snapped* distance to
-                // the next maneuver. When the user is completely off the route, that snap
-                // is geometrically unsound: a user laterally far from the route still
-                // projects onto it somewhere, and the resulting "distance to next maneuver"
-                // is the phantom snap's distance, not the user's. Surfacing instructions
-                // paced off that phantom distance produces wrong countdowns to maneuvers
-                // the user can't take from their current position. Suppress both while
-                // completely off-route — the deviation flag (and the consumer's own alert)
-                // is the right cue to surface; resume normal instruction emission on
-                // return. `OffStepOnRoute` is intentionally not suppressed: the user is
-                // still on the route polyline, and the step-advance flow will reconcile
-                // shortly. Apps that don't want any of this policy can configure
-                // `RouteDeviationTracking::None`.
-                let (visual_instruction, spoken_instruction) =
-                    if deviation.is_completely_off_route() {
-                        (None, None)
-                    } else {
-                        (
-                            current_step
-                                .get_active_visual_instruction(progress.distance_to_next_maneuver)
-                                .cloned(),
-                            current_step
-                                .get_current_spoken_instruction(progress.distance_to_next_maneuver)
-                                .cloned(),
-                        )
-                    };
+                let visual_instruction = current_step
+                    .get_active_visual_instruction(progress.distance_to_next_maneuver)
+                    .cloned();
+                let spoken_instruction = current_step
+                    .get_current_spoken_instruction(progress.distance_to_next_maneuver)
+                    .cloned();
+
                 let annotation_json = current_step_geometry_index
                     .and_then(|index| current_step.get_annotation_at_current_index(index));
 
-                TripState::Navigating {
+                let trip_state = TripState::Navigating {
                     current_step_geometry_index,
                     user_location: current_user_location,
                     snapped_user_location,
@@ -450,15 +384,45 @@ impl NavigationController {
                     remaining_waypoints,
                     progress,
                     summary: updated_summary,
-                    deviation,
+                    deviation: previous_deviation,
                     visual_instruction,
                     spoken_instruction,
                     annotation_json,
-                }
+                };
+                self.apply_route_deviation(trip_state, known_deviation)
             }
             // Pass through
             TripState::Idle { .. } | TripState::Complete { .. } => trip_state,
         }
+    }
+
+    /// Classify a new fix and suppress guidance only when completely off the route.
+    fn apply_route_deviation(
+        &self,
+        mut trip_state: TripState,
+        known_deviation: Option<RouteDeviation>,
+    ) -> TripState {
+        let current_deviation = known_deviation.unwrap_or_else(|| {
+            self.config
+                .route_deviation_tracking
+                .check_route_deviation(&self.route, &trip_state)
+        });
+        if let TripState::Navigating {
+            deviation,
+            visual_instruction,
+            spoken_instruction,
+            ..
+        } = &mut trip_state
+        {
+            *deviation = current_deviation;
+            // A snap from entirely off route produces misleading guidance.
+            // OffStepOnRoute still points to a remaining step and may legitimately advance.
+            if current_deviation.is_completely_off_route() {
+                *visual_instruction = None;
+                *spoken_instruction = None;
+            }
+        }
+        trip_state
     }
 
     /// Snaps the user's location to the route line and updates the user's course if necessary.
@@ -765,6 +729,59 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_step_advance_checks_current_location_for_deviation() {
+        use crate::deviation_detection::RouteDeviationTracking;
+        use crate::navigation_controller::step_advance::conditions::{
+            DeviationCalculationPolicy, DistanceFromStepCondition, ManualStepCondition,
+        };
+        use crate::navigation_controller::test_helpers::{
+            gen_dummy_route_step, gen_route_from_steps,
+        };
+        use crate::test_utils::make_user_location;
+        use geo::coord;
+
+        let route = gen_route_from_steps(vec![
+            gen_dummy_route_step(0.0, 0.0, 0.001, 0.0),
+            gen_dummy_route_step(0.001, 0.0, 0.002, 0.0),
+            gen_dummy_route_step(0.002, 0.0, 0.003, 0.0),
+        ]);
+        let mut config =
+            get_test_navigation_controller_config(Arc::new(DistanceFromStepCondition {
+                distance: 35,
+                minimum_horizontal_accuracy: 20,
+                calculation_policy: DeviationCalculationPolicy::WhileOnRoute,
+            }));
+        config.route_deviation_tracking = RouteDeviationTracking::StaticThreshold {
+            minimum_horizontal_accuracy: 20,
+            max_acceptable_deviation: 30.0,
+        };
+        config.arrival_step_advance_condition = Arc::new(ManualStepCondition);
+
+        let first_step_end = route.steps[0].geometry[1];
+        let second_step_end = route.steps[1].geometry[1];
+        let controller = create_navigator(route, config, false);
+
+        let initial = controller.get_initial_state(make_user_location(coord!(x: 0.0, y: 0.0), 5.0));
+        // Jump ~45 m laterally: farther than both thresholds, but not along a future step.
+        let off_route = controller.update_user_location(
+            make_user_location(coord!(x: 0.0005, y: 0.0004), 5.0),
+            initial,
+        );
+        let trip = off_route.trip_state();
+        assert_eq!(trip.current_step().unwrap().geometry[1], first_step_end);
+        assert!(trip.deviation().unwrap().is_completely_off_route());
+
+        // Jump onto the second step next. WhileOnRoute must permit catching up immediately.
+        let on_second_step = controller.update_user_location(
+            make_user_location(coord!(x: 0.0015, y: 0.0), 5.0),
+            off_route,
+        );
+        let trip = on_second_step.trip_state();
+        assert_eq!(trip.current_step().unwrap().geometry[1], second_step_end);
+        assert_eq!(trip.deviation(), Some(RouteDeviation::NoDeviation));
+    }
+
     /// Off-route should suppress visual + spoken instructions, because they are derived
     /// from the snapped distance to the next maneuver — which is geometrically unsound
     /// when the user is laterally far from the route. Returning to the route should
@@ -827,17 +844,11 @@ mod tests {
         // in the route, regardless of where the route winds. The deviation check scans all
         // remaining steps and returns NoDeviation if the user is close to any of them.
         //
-        // Note: `update_user_location` computes deviation against the *previous* trip
-        // state's user_location (mod.rs:289), so the deviation flag lags one tick. The
-        // first off-route update therefore still reports NoDeviation; the second flips it
-        // to `Deviation { kind: CompletelyOffRoute }` (the user is 55km from every step),
-        // and that is when instruction suppression activates.
         let off_route_loc = make_user_location(
             coord!(x: start_coord.lng + 0.5, y: start_coord.lat + 0.5),
             5.0,
         );
-        let off_state_lagged = controller.update_user_location(off_route_loc.clone(), initial);
-        let off_state = controller.update_user_location(off_route_loc, off_state_lagged);
+        let off_state = controller.update_user_location(off_route_loc, initial);
         match off_state.trip_state() {
             TripState::Navigating {
                 deviation,
@@ -847,7 +858,7 @@ mod tests {
             } => {
                 assert!(
                     deviation.is_completely_off_route(),
-                    "expected CompletelyOffRoute on second off-route tick, got {deviation:?}"
+                    "expected CompletelyOffRoute on the first off-route fix, got {deviation:?}"
                 );
                 assert!(
                     visual_instruction.is_none(),
@@ -861,11 +872,8 @@ mod tests {
             other => panic!("expected Navigating, got {other:?}"),
         };
 
-        // 3. Update back to the on-route location. The first return tick still carries
-        // the lagged CompletelyOffRoute flag (deviation is computed from the previous
-        // user_location, which was off-route), so update twice to clear the lag.
-        let recovered_lagged = controller.update_user_location(on_route_loc.clone(), off_state);
-        let recovered = controller.update_user_location(on_route_loc, recovered_lagged);
+        // 3. Guidance resumes on the first fix back on the route.
+        let recovered = controller.update_user_location(on_route_loc, off_state);
         match recovered.trip_state() {
             TripState::Navigating {
                 deviation,
