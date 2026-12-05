@@ -545,6 +545,95 @@ mod tests {
     use crate::test_utils::{TestRoute, redact_properties};
     use std::sync::Arc;
 
+    #[test]
+    fn first_fix_spoken_guidance_follows_route_departure_and_return() {
+        use crate::deviation_detection::RouteDeviationTracking;
+        use crate::models::SpokenInstruction;
+        use crate::navigation_controller::step_advance::conditions::ManualStepCondition;
+        use crate::navigation_controller::test_helpers::{
+            gen_dummy_route_step, gen_route_from_steps,
+        };
+        use crate::test_utils::make_user_location;
+        use geo::coord;
+
+        let mut step = gen_dummy_route_step(0.0, 0.0, 0.001, 0.0);
+        let cue = SpokenInstruction {
+            text: "Turn right".into(),
+            ssml: None,
+            trigger_distance_before_maneuver: step.distance,
+            utterance_id: uuid::Uuid::nil(),
+        };
+        step.spoken_instructions.push(cue.clone());
+        let route = gen_route_from_steps(vec![step, gen_dummy_route_step(0.001, 0.0, 0.002, 0.0)]);
+        let mut config = get_test_navigation_controller_config(Arc::new(ManualStepCondition));
+        config.arrival_step_advance_condition = Arc::new(ManualStepCondition);
+        config.route_deviation_tracking = RouteDeviationTracking::StaticThreshold {
+            minimum_horizontal_accuracy: 20,
+            max_acceptable_deviation: 30.0,
+        };
+        let controller = create_navigator(route, config, false);
+        let spoken = |state: &NavState| match state.trip_state() {
+            TripState::Navigating {
+                spoken_instruction, ..
+            } => spoken_instruction,
+            other => panic!("expected active navigation, got {other:?}"),
+        };
+
+        // All three fixes project onto the same point, where the cue is eligible.
+        let on_route = make_user_location(coord!(x: 0.0005, y: 0.0), 5.0);
+        let initial = controller.get_initial_state(on_route.clone());
+        assert_eq!(spoken(&initial).as_ref(), Some(&cue));
+        let away = controller.update_user_location(
+            make_user_location(coord!(x: 0.0005, y: 0.0004), 5.0),
+            initial,
+        );
+        let departure_cue = spoken(&away);
+        let returned = controller.update_user_location(on_route, away);
+        assert_eq!((departure_cue, spoken(&returned)), (None, Some(cue)));
+    }
+
+    #[test]
+    fn first_fix_always_policy_permits_off_route_step_advance() {
+        use crate::deviation_detection::RouteDeviationTracking;
+        use crate::navigation_controller::step_advance::conditions::{
+            DeviationCalculationPolicy, DistanceFromStepCondition, ManualStepCondition,
+        };
+        use crate::navigation_controller::test_helpers::{
+            gen_dummy_route_step, gen_route_from_steps,
+        };
+        use crate::test_utils::make_user_location;
+        use geo::coord;
+
+        let next = gen_dummy_route_step(0.001, 0.0, 0.002, 0.0);
+        let route = gen_route_from_steps(vec![
+            gen_dummy_route_step(0.0, 0.0, 0.001, 0.0),
+            next.clone(),
+            gen_dummy_route_step(0.002, 0.0, 0.003, 0.0),
+        ]);
+        let mut config =
+            get_test_navigation_controller_config(Arc::new(DistanceFromStepCondition {
+                distance: 35,
+                minimum_horizontal_accuracy: 20,
+                calculation_policy: DeviationCalculationPolicy::Always,
+            }));
+        config.arrival_step_advance_condition = Arc::new(ManualStepCondition);
+        config.route_deviation_tracking = RouteDeviationTracking::StaticThreshold {
+            minimum_horizontal_accuracy: 20,
+            max_acceptable_deviation: 30.0,
+        };
+        let controller = create_navigator(route, config, false);
+        let initial =
+            controller.get_initial_state(make_user_location(coord!(x: 0.0005, y: 0.0), 5.0));
+        let away = controller.update_user_location(
+            make_user_location(coord!(x: 0.0005, y: 0.0004), 5.0),
+            initial,
+        );
+        assert_eq!(
+            away.trip_state().current_step().unwrap().geometry,
+            next.geometry
+        );
+    }
+
     fn test_full_route_state_snapshot(
         route: Route,
         step_advance_condition: Arc<dyn StepAdvanceCondition>,
