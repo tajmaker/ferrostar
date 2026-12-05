@@ -1,0 +1,306 @@
+From 2be3222e8eecc60b394912ceb11bfc8fde55fa44 Mon Sep 17 00:00:00 2001
+From: "OSS Contributor (AI)" <oss-contributor@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:35:35 +0500
+Subject: [PATCH] Do not treat a manual step advance as a new deviation event
+
+Publish the reclassified step and cached location, but let LocationProviding and NavigationLocationProviding drive corrective actions. Exercise successive manual advances and recovery of corrective behavior on the next real fix on both mobile adapters.
+
+AI assistance: OpenAI Codex authored this private prototype and tests. Human review and platform test verification are required before any publication.
+---
+ .../ferrostar/core/FerrostarCoreTest.kt       | 97 +++++++++++++++++++
+ .../ferrostar/core/FerrostarCore.kt           | 12 ++-
+ .../Sources/FerrostarCore/FerrostarCore.swift |  9 +-
+ .../FerrostarCoreTests.swift                  | 90 +++++++++++++++++
+ 4 files changed, 202 insertions(+), 6 deletions(-)
+
+diff --git a/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt b/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt
+index 7a07372..3c9afe7 100644
+--- a/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt
++++ b/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt
+@@ -1,6 +1,8 @@
+ package com.stadiamaps.ferrostar.core
+ 
++import android.location.Location
+ import com.stadiamaps.ferrostar.core.http.OkHttpClientProvider.Companion.toOkHttpClientProvider
++import com.stadiamaps.ferrostar.core.location.NavigationLocationProviding
+ import com.stadiamaps.ferrostar.core.location.SimulatedLocationProvider
+ import com.stadiamaps.ferrostar.core.service.ForegroundServiceManager
+ import io.mockk.every
+@@ -10,7 +12,12 @@ import io.mockk.slot
+ import io.mockk.verify
+ import io.mockk.verifyOrder
+ import java.time.Instant
++import java.util.concurrent.atomic.AtomicInteger
++import kotlinx.coroutines.flow.MutableSharedFlow
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.runBlocking
+ import kotlinx.coroutines.test.runTest
++import kotlinx.coroutines.withTimeout
+ import okhttp3.OkHttpClient
+ import okhttp3.ResponseBody.Companion.toResponseBody
+ import okhttp3.mock.MediaTypes
+@@ -511,6 +518,96 @@ class FerrostarCoreTest {
+     //        assert(processor.called)
+   }
+ 
++  @Test
++  fun manualAdvancePublishesDeviationWithoutRequestingCorrection() = runBlocking {
++    val geometry = listOf(0.0, 0.001, 0.002, 0.003).map { GeographicCoordinate(0.0, it) }
++    val steps =
++        geometry.zipWithNext { start, end ->
++          mockRoute.steps.single().copy(geometry = listOf(start, end), distance = 111.0)
++        }
++    val route =
++        mockRoute.copy(
++            geometry = geometry,
++            bbox = BoundingBox(sw = geometry.first(), ne = geometry.last()),
++            distance = 333.0,
++            waypoints = listOf(geometry.first(), geometry.last()).map {
++              Waypoint(coordinate = it, kind = WaypointKind.BREAK)
++            },
++            steps = steps,
++        )
++    val fixes = MutableSharedFlow<Location>(replay = 1)
++    val locationProvider =
++        object : NavigationLocationProviding {
++          override suspend fun lastLocation(): Location? = null
++
++          override fun locationUpdates(intervalMillis: Long) = fixes
++        }
++    val core =
++        FerrostarCore(
++            routeAdapter =
++                RouteAdapter(MockGetRouteRequestGenerator(), MockRouteResponseParser(listOf(route))),
++            httpClient = OkHttpClient.Builder().build().toOkHttpClientProvider(),
++            locationProvider = locationProvider,
++            navigationControllerConfig =
++                NavigationControllerConfig(
++                    WaypointAdvanceMode.WaypointWithinRange(100.0),
++                    stepAdvanceManual(),
++                    stepAdvanceManual(),
++                    RouteDeviationTracking.StaticThreshold(20u, 30.0),
++                    CourseFiltering.RAW,
++                ),
++        )
++    val corrections = AtomicInteger()
++    core.deviationHandler = RouteDeviationHandler { _, _, _ ->
++      corrections.incrementAndGet()
++      CorrectiveAction.DoNothing
++    }
++
++    val initialCoordinate = GeographicCoordinate(0.0, 0.0005)
++    fun locationFix(timeMillis: Long) =
++        Location("test").apply {
++          latitude = initialCoordinate.lat
++          longitude = initialCoordinate.lng
++          accuracy = 5.0f
++          time = timeMillis
++        }
++
++    suspend fun deliverFix(timeMillis: Long): TripState.Navigating {
++      fixes.emit(locationFix(timeMillis))
++      val state =
++          withTimeout(5_000) {
++            core.state.first {
++              val fix = (it.tripState as? TripState.Navigating)?.userLocation
++              fix != null &&
++                  fix.coordinates == initialCoordinate &&
++                  fix.timestamp == Instant.ofEpochMilli(timeMillis)
++            }
++          }
++      return state.tripState as TripState.Navigating
++    }
++
++    core.startNavigation(route)
++    try {
++      val timeMillis = System.currentTimeMillis()
++      assertEquals(RouteDeviation.NoDeviation, deliverFix(timeMillis).deviation)
++      for (step in steps.drop(1)) {
++        core.advanceToNextStep()
++        val trip = core.state.value.tripState as TripState.Navigating
++        assertEquals(step, trip.remainingSteps.first())
++        assertTrue(
++            (trip.deviation as? RouteDeviation.Deviation)?.kind is DeviationKind.CompletelyOffRoute
++        )
++        assertEquals(0, corrections.get())
++      }
++
++      // A real update at the same coordinate can still request correction.
++      deliverFix(timeMillis + 1_000)
++      assertEquals(1, corrections.get())
++    } finally {
++      core.stopNavigation()
++    }
++  }
++
+   // NOTE: This test mirrors the Kotlin code sample in guide/src/session-recording.md.
+   // If the recording API surface changes here, update the guide accordingly and
+   // re-run `mdbook build` from `guide/`.
+diff --git a/android/core/src/main/java/com/stadiamaps/ferrostar/core/FerrostarCore.kt b/android/core/src/main/java/com/stadiamaps/ferrostar/core/FerrostarCore.kt
+index 5a9e46e..e83ba02 100644
+--- a/android/core/src/main/java/com/stadiamaps/ferrostar/core/FerrostarCore.kt
++++ b/android/core/src/main/java/com/stadiamaps/ferrostar/core/FerrostarCore.kt
+@@ -355,7 +355,7 @@ class FerrostarCore(
+     if (session != null && location != null) {
+       _navState.value?.let {
+         val newState = session.advanceToNextStep(state = it)
+-        handleStateUpdate(newState, location)
++        handleStateUpdate(newState, location, isManualAdvance = true)
+ 
+         _navState.update { newState }
+         _state.update { currentState ->
+@@ -389,11 +389,17 @@ class FerrostarCore(
+    * This is where reactions are triggered in response to a state change (ex: initiating
+    * recalculation as the user goes off route).
+    */
+-  private fun handleStateUpdate(newState: NavState, location: UserLocation) {
++  private fun handleStateUpdate(
++      newState: NavState,
++      location: UserLocation,
++      isManualAdvance: Boolean = false,
++  ) {
+     val tripState = newState.tripState
+     if (tripState is TripState.Navigating) {
+       val deviation = tripState.deviation
+-      if (deviation is RouteDeviation.Deviation) {
++      // A manual skip republishes the cached fix against the new step.
++      // Wait for a location update before acting on its deviation.
++      if (!isManualAdvance && deviation is RouteDeviation.Deviation) {
+         if (
+             !_routeRequestInFlight && // We can't have a request in flight already
+                 hasWaitedMinimumRecalculationDelay(
+diff --git a/apple/Sources/FerrostarCore/FerrostarCore.swift b/apple/Sources/FerrostarCore/FerrostarCore.swift
+index 41d26b0..127619d 100644
+--- a/apple/Sources/FerrostarCore/FerrostarCore.swift
++++ b/apple/Sources/FerrostarCore/FerrostarCore.swift
+@@ -415,7 +415,7 @@ public protocol FerrostarCoreDelegate: AnyObject {
+         }
+ 
+         let newState = session.advanceToNextStep(state: state)
+-        update(newState, location: lastLocation)
++        update(newState, location: lastLocation, isManualAdvance: true)
+     }
+ 
+     // TODO: Ability to pause without totally stopping and clearing state
+@@ -440,7 +440,7 @@ public protocol FerrostarCoreDelegate: AnyObject {
+     /// Internal state update.
+     ///
+     /// You should call this rather than setting properties directly
+-    private func update(_ state: NavState, location: UserLocation) {
++    private func update(_ state: NavState, location: UserLocation, isManualAdvance: Bool = false) {
+         let sessionID = navigationSessionID
+         DispatchQueue.main.async {
+             guard sessionID == self.navigationSessionID else {
+@@ -471,7 +471,10 @@ public protocol FerrostarCoreDelegate: AnyObject {
+                     // No action
+                     break
+                 case let .deviation(kind: kind):
+-                    guard !self.routeRequestInFlight, // We can't have a request in flight already
++                    // A manual skip republishes the cached fix against the new step.
++                    // Wait for a location update before acting on its deviation.
++                    guard !isManualAdvance,
++                          !self.routeRequestInFlight, // We can't have a request in flight already
+                           // Ensure a minimum cool down before a new route fetch
+                           self.lastAutomaticRecalculation?.timeIntervalSinceNow ?? -TimeInterval
+                               .greatestFiniteMagnitude < -self
+diff --git a/apple/Tests/FerrostarCoreTests/FerrostarCoreTests.swift b/apple/Tests/FerrostarCoreTests/FerrostarCoreTests.swift
+index 003376f..4762f3c 100644
+--- a/apple/Tests/FerrostarCoreTests/FerrostarCoreTests.swift
++++ b/apple/Tests/FerrostarCoreTests/FerrostarCoreTests.swift
+@@ -461,6 +461,96 @@ final class FerrostarCoreTests: XCTestCase {
+         XCTAssert(core.state?.isCalculatingNewRoute == false, "Expected to no longer be calculating a new route")
+     }
+ 
++    @MainActor
++    func testManualAdvancePublishesDeviationWithoutRequestingCorrection() async throws {
++        final class DeviationDelegate: FerrostarCoreDelegate {
++            var corrections = 0
++
++            func core(_: FerrostarCore, didStartWith _: Route) {}
++
++            func core(
++                _: FerrostarCore,
++                correctiveActionForDeviation _: DeviationKind,
++                remainingWaypoints _: [Waypoint]
++            ) -> CorrectiveAction {
++                corrections += 1
++                return .doNothing
++            }
++
++            func core(_: FerrostarCore, loadedAlternateRoutes _: [Route]) {}
++        }
++
++        // State updates are queued on main, so enqueue a barrier after each input.
++        func waitForStateUpdate() async {
++            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
++                DispatchQueue.main.async { continuation.resume() }
++            }
++        }
++
++        let geometry = [0.0, 0.001, 0.002, 0.003].map { GeographicCoordinate(lat: 0, lng: $0) }
++        let steps = zip(geometry, geometry.dropFirst()).map { segment in
++            var step = mockRoute.steps[0]
++            step.geometry = [segment.0, segment.1]
++            step.distance = 111
++            return step
++        }
++        let route = Route(
++            geometry: geometry,
++            bbox: BoundingBox(sw: geometry[0], ne: geometry[3]),
++            distance: 333,
++            waypoints: [geometry[0], geometry[3]].map { Waypoint(coordinate: $0, kind: .break) },
++            steps: steps
++        )
++        let firstFix = UserLocation(
++            coordinates: GeographicCoordinate(lat: 0, lng: 0.0005),
++            horizontalAccuracy: 5,
++            courseOverGround: nil,
++            timestamp: Date(),
++            speed: nil
++        )
++        let locationProvider = SimulatedLocationProvider()
++        let core = FerrostarCore(
++            routeAdapter: mockGETRouteAdapter,
++            locationProvider: locationProvider,
++            navigationControllerConfig: .init(
++                waypointAdvance: .waypointWithinRange(100.0),
++                stepAdvanceCondition: stepAdvanceManual(),
++                arrivalStepAdvanceCondition: stepAdvanceManual(),
++                routeDeviationTracking: .staticThreshold(
++                    minimumHorizontalAccuracy: 20,
++                    maxAcceptableDeviation: 30
++                ),
++                snappedLocationCourseFiltering: .raw
++            ),
++            networkSession: MockURLSession()
++        )
++        let delegate = DeviationDelegate()
++        core.delegate = delegate
++        defer { core.stopNavigation() }
++
++        try core.startNavigation(route: route)
++        locationProvider.lastLocation = firstFix
++        await waitForStateUpdate()
++        XCTAssertEqual(core.state?.currentDeviation, .noDeviation)
++
++        for step in steps.dropFirst() {
++            core.advanceToNextStep()
++            await waitForStateUpdate()
++            XCTAssertEqual(core.state?.currentStep, step)
++            guard case .deviation(kind: .completelyOffRoute(_))? = core.state?.currentDeviation else {
++                return XCTFail("Expected deviation relative to the new step")
++            }
++            XCTAssertEqual(delegate.corrections, 0)
++        }
++
++        // A real update at the same coordinate can still request correction.
++        var secondFix = firstFix
++        secondFix.timestamp = firstFix.timestamp.addingTimeInterval(1)
++        locationProvider.lastLocation = secondFix
++        await waitForStateUpdate()
++        XCTAssertEqual(delegate.corrections, 1)
++    }
++
+     /// NOTE: This test mirrors the iOS code sample in guide/src/session-recording.md.
+     /// If the recording API surface changes here, update the guide accordingly and
+     /// re-run `mdbook build` from `guide/`.

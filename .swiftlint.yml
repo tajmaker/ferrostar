@@ -1,6 +1,0 @@
-excluded: # case-sensitive paths to ignore during linting. Takes precedence over `included`
-  - apple/Sources/UniFFI
-
-disabled_rules:
-  - trailing_comma
-  - line_length

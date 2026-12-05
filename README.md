@@ -1,18 +1,1 @@
-# Ferrostar
-
-Ferrostar is a FOSS navigation SDK built from the ground up for the future.
-
-## Getting Started
-
-### As a User
-
-Check out the [guide](https://stadiamaps.github.io/ferrostar/)!
-
-### As a Contributor
-
-See our [CONTRIBUTING](CONTRIBUTING.md) guide
-for info on expectations and dev environment setup.
-
-![A screenshot of a demo application running on iOS](screenshot.png)
-
-![A screenshot of a demo application running on Android](screenshot-android.png)
+Isolated CI-only platform validation for Ferrostar #739. Do not merge. Frozen base 1e6acfcd402703dd3393fd00abe9e37538ba6b5d, expected patched tree a1047b01fb68af2b3df65d0df25ac2e3d8bf0783.
