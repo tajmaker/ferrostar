@@ -16,7 +16,7 @@ use crate::{
         advance_step, apply_snapped_course, calculate_trip_progress,
         index_of_closest_segment_origin, snap_user_location_to_line,
     },
-    deviation_detection::RouteDeviation,
+    deviation_detection::{RouteDeviation, RouteDeviationTracking},
     models::{Route, RouteStep, UserLocation, Waypoint},
     navigation_controller::{
         models::TripSummary,
@@ -166,55 +166,7 @@ impl Navigator for NavigationController {
     /// This method takes the intermediate state (e.g., from `update_user_location`) and advances if necessary,
     /// and does not handle anything like snapping.
     fn advance_to_next_step(&self, state: NavState) -> NavState {
-        match state.trip_state() {
-            TripState::Navigating {
-                user_location,
-                ref remaining_steps,
-                ref remaining_waypoints,
-                deviation,
-                summary,
-                ..
-            } => {
-                let update = advance_step(remaining_steps);
-                match update {
-                    StepAdvanceStatus::Advanced { step: current_step } => {
-                        // Trim the remaining waypoints if needed.
-                        let waypoints_result = self.get_new_waypoints(
-                            &state.trip_state(),
-                            WaypointCheckEvent::StepAdvanced(current_step.clone()),
-                        );
-                        let remaining_waypoints = match waypoints_result {
-                            WaypointAdvanceResult::Unchanged => remaining_waypoints.clone(),
-                            WaypointAdvanceResult::Changed(new_waypoints) => new_waypoints,
-                        };
-
-                        // Apply the updates
-                        let mut remaining_steps = remaining_steps.clone();
-                        remaining_steps.remove(0);
-
-                        // Create a new trip state with the updated current_step
-                        // and remaining_steps
-                        let trip_state = self.create_intermediate_trip_state(
-                            state.trip_state(),
-                            user_location,
-                            current_step,
-                            remaining_steps,
-                            remaining_waypoints,
-                            Some(deviation),
-                        );
-
-                        // Reset condition state on every step advance. Auto-advance gets a fresh
-                        // condition via `should_advance_step` returning `advance_to_new_instance`,
-                        // but manual advance bypasses that — without this reset, stateful latches
-                        // would leak from the previous step into the next one.
-                        NavState::new(trip_state, state.step_advance_condition().new_instance())
-                    }
-                    StepAdvanceStatus::EndOfRoute => NavState::complete(user_location, summary),
-                }
-            }
-            // Pass through
-            TripState::Idle { .. } | TripState::Complete { .. } => state.clone(),
-        }
+        self.advance_to_next_step_inner(&state, false)
     }
 
     /// Updates the user's current location and updates the navigation state accordingly.
@@ -241,6 +193,74 @@ impl Navigator for NavigationController {
 
 // Shared functionality for the navigation controller that is not exported by `UniFFI`.
 impl NavigationController {
+    /// Advance one step, deferring static deviation classification if the location-update
+    /// loop will immediately evaluate the same fix against the new step.
+    fn advance_to_next_step_inner(
+        &self,
+        state: &NavState,
+        will_recheck_deviation: bool,
+    ) -> NavState {
+        match state.trip_state() {
+            TripState::Navigating {
+                user_location,
+                ref remaining_steps,
+                ref remaining_waypoints,
+                deviation,
+                summary,
+                ..
+            } => {
+                let update = advance_step(remaining_steps);
+                match update {
+                    StepAdvanceStatus::Advanced { step: current_step } => {
+                        // Trim the remaining waypoints if needed.
+                        let waypoints_result = self.get_new_waypoints(
+                            &state.trip_state(),
+                            WaypointCheckEvent::StepAdvanced(current_step.clone()),
+                        );
+                        let remaining_waypoints = match waypoints_result {
+                            WaypointAdvanceResult::Unchanged => remaining_waypoints.clone(),
+                            WaypointAdvanceResult::Changed(new_waypoints) => new_waypoints,
+                        };
+
+                        // Apply the updates
+                        let mut remaining_steps = remaining_steps.clone();
+                        remaining_steps.remove(0);
+
+                        // Static deviation depends on the remaining steps. Refresh it when
+                        // returning to the caller; keep the already evaluated result for
+                        // Custom and None, and when the location-update loop will recheck.
+                        let known_deviation = if !will_recheck_deviation
+                            && matches!(
+                                self.config.route_deviation_tracking,
+                                RouteDeviationTracking::StaticThreshold { .. }
+                            ) {
+                            None
+                        } else {
+                            Some(deviation)
+                        };
+                        let trip_state = self.create_intermediate_trip_state(
+                            state.trip_state(),
+                            user_location,
+                            current_step,
+                            remaining_steps,
+                            remaining_waypoints,
+                            known_deviation,
+                        );
+
+                        // Reset condition state on every step advance. Auto-advance gets a fresh
+                        // condition via `should_advance_step` returning `advance_to_new_instance`,
+                        // but manual advance bypasses that — without this reset, stateful latches
+                        // would leak from the previous step into the next one.
+                        NavState::new(trip_state, state.step_advance_condition().new_instance())
+                    }
+                    StepAdvanceStatus::EndOfRoute => NavState::complete(user_location, summary),
+                }
+            }
+            // Pass through
+            TripState::Idle { .. } | TripState::Complete { .. } => state.clone(),
+        }
+    }
+
     /// Applies a location update to the current step and advances at most one step.
     ///
     /// Returns [`ControlFlow::Continue`] when the controller advanced
@@ -297,7 +317,8 @@ impl NavigationController {
 
                 if should_advance {
                     // Advance to the next step
-                    let updated_state = self.advance_to_next_step(intermediate_nav_state);
+                    let updated_state =
+                        self.advance_to_next_step_inner(&intermediate_nav_state, !is_arriving);
 
                     return if is_arriving {
                         ControlFlow::Break(updated_state)
@@ -325,8 +346,8 @@ impl NavigationController {
     /// - `current_step`: The current route step.
     /// - `remaining_steps`: The remaining route steps.
     /// - `remaining_waypoints`: The remaining waypoints.
-    /// - `known_deviation`: The already evaluated deviation when advancing without a new GPS fix.
-    ///   Otherwise, evaluate deviation from the updated trip state before step conditions run.
+    /// - `known_deviation`: A classification to reuse when appropriate.
+    ///   Otherwise, evaluate deviation from the updated trip state.
     ///
     /// Returns:
     /// - `TripState`: The intermediate trip state.
@@ -396,7 +417,7 @@ impl NavigationController {
         }
     }
 
-    /// Classify a new fix and suppress guidance only when completely off the route.
+    /// Apply deviation to the current trip state and suppress guidance when completely off route.
     fn apply_route_deviation(
         &self,
         mut trip_state: TripState,
@@ -631,6 +652,220 @@ mod tests {
         assert_eq!(
             away.trip_state().current_step().unwrap().geometry,
             next.geometry
+        );
+    }
+
+    #[test]
+    fn step_deviation_manual_advance_reclassifies_remaining_route() {
+        use crate::deviation_detection::RouteDeviationTracking;
+        use crate::navigation_controller::step_advance::conditions::ManualStepCondition;
+        use crate::navigation_controller::test_helpers::{
+            gen_dummy_route_step, gen_route_from_steps,
+        };
+        use crate::test_utils::make_user_location;
+        use geo::coord;
+        let route = gen_route_from_steps(vec![
+            gen_dummy_route_step(0.0, 0.0, 0.001, 0.0),
+            gen_dummy_route_step(0.001, 0.0, 0.002, 0.0),
+        ]);
+        let mut config = get_test_navigation_controller_config(Arc::new(ManualStepCondition));
+        config.arrival_step_advance_condition = Arc::new(ManualStepCondition);
+        let tracking = RouteDeviationTracking::StaticThreshold {
+            minimum_horizontal_accuracy: 20,
+            max_acceptable_deviation: 30.0,
+        };
+        config.route_deviation_tracking = tracking.clone();
+        let controller = NavigationController::new(route.clone(), config);
+        let fix = make_user_location(coord!(x: 0.0005, y: 0.0), 5.0);
+        let initial = controller.get_initial_state(fix);
+        assert_eq!(
+            initial.trip_state().deviation(),
+            Some(RouteDeviation::NoDeviation)
+        );
+        let advanced = controller.advance_to_next_step(initial);
+        let trip = advanced.trip_state();
+        assert_eq!(
+            trip.current_step().unwrap().geometry,
+            route.steps[1].geometry
+        );
+        assert_eq!(trip.user_location(), Some(fix));
+        assert!(trip.deviation().unwrap().is_completely_off_route());
+    }
+
+    #[test]
+    fn step_deviation_arrival_advance_reclassifies_final_step() {
+        use crate::deviation_detection::RouteDeviationTracking;
+        use crate::navigation_controller::step_advance::conditions::{
+            DeviationCalculationPolicy, DistanceFromStepCondition,
+        };
+        use crate::navigation_controller::test_helpers::{
+            gen_dummy_route_step, gen_route_from_steps,
+        };
+        use crate::test_utils::make_user_location;
+        use geo::coord;
+        let route = gen_route_from_steps(vec![
+            gen_dummy_route_step(0.0, 0.0, 0.001, 0.0),
+            gen_dummy_route_step(0.001, 0.0, 0.002, 0.0),
+        ]);
+        let mut config =
+            get_test_navigation_controller_config(Arc::new(DistanceFromStepCondition {
+                distance: 35,
+                minimum_horizontal_accuracy: 20,
+                calculation_policy: DeviationCalculationPolicy::WhileOnRoute,
+            }));
+        config.arrival_step_advance_condition = config.step_advance_condition.clone();
+        let tracking = RouteDeviationTracking::StaticThreshold {
+            minimum_horizontal_accuracy: 20,
+            max_acceptable_deviation: 30.0,
+        };
+        config.route_deviation_tracking = tracking.clone();
+        let controller = NavigationController::new(route.clone(), config);
+        let initial =
+            controller.get_initial_state(make_user_location(coord!(x: 0.0005, y: 0.0), 5.0));
+        let fix = make_user_location(coord!(x: 0.0015, y: 0.0), 5.0);
+        let advanced = controller.update_user_location(fix, initial);
+        let trip = advanced.trip_state();
+        assert_eq!(
+            trip.current_step().unwrap().geometry,
+            route.steps[1].geometry
+        );
+        let complete = controller.advance_to_next_step(advanced);
+        assert!(matches!(complete.trip_state(), TripState::Complete { .. }));
+        assert_eq!(trip.user_location(), Some(fix));
+        assert_eq!(trip.deviation(), Some(RouteDeviation::NoDeviation));
+    }
+
+    #[test]
+    fn step_deviation_custom_detector_receives_current_fix_and_reuses_classification() {
+        use crate::deviation_detection::{RouteDeviationDetector, RouteDeviationTracking};
+        use crate::navigation_controller::step_advance::conditions::{
+            DeviationCalculationPolicy, DistanceFromStepCondition, ManualStepCondition,
+        };
+        use crate::navigation_controller::test_helpers::{
+            gen_dummy_route_step, gen_route_from_steps,
+        };
+        use crate::test_utils::make_user_location;
+        use geo::coord;
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Detector(Mutex<Vec<(UserLocation, usize)>>);
+        impl RouteDeviationDetector for Detector {
+            fn check_route_deviation(&self, _: Route, state: TripState) -> RouteDeviation {
+                if let TripState::Navigating {
+                    user_location,
+                    remaining_steps,
+                    ..
+                } = state
+                {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((user_location, remaining_steps.len()));
+                }
+                RouteDeviation::NoDeviation
+            }
+        }
+        for automatic in [false, true] {
+            let detector = Arc::new(Detector::default());
+            let route = gen_route_from_steps(vec![
+                gen_dummy_route_step(0.0, 0.0, 0.001, 0.0),
+                gen_dummy_route_step(0.001, 0.0, 0.002, 0.0),
+            ]);
+            let condition: Arc<dyn StepAdvanceCondition> = if automatic {
+                Arc::new(DistanceFromStepCondition {
+                    distance: 35,
+                    minimum_horizontal_accuracy: 20,
+                    calculation_policy: DeviationCalculationPolicy::Always,
+                })
+            } else {
+                Arc::new(ManualStepCondition)
+            };
+            let mut config = get_test_navigation_controller_config(condition.clone());
+            config.arrival_step_advance_condition = condition;
+            config.route_deviation_tracking = RouteDeviationTracking::Custom {
+                detector: detector.clone(),
+            };
+            let controller = NavigationController::new(route.clone(), config);
+            let start = make_user_location(coord!(x: 0.0005, y: 0.0), 5.0);
+            let fix = make_user_location(coord!(x: 0.0015, y: 0.0), 5.0);
+            let initial = controller.get_initial_state(start);
+            let updated = controller.update_user_location(fix, initial);
+            let advanced = if automatic {
+                updated
+            } else {
+                controller.advance_to_next_step(updated)
+            };
+            let trip = advanced.trip_state();
+            assert_eq!(
+                trip.current_step().unwrap().geometry,
+                route.steps[1].geometry
+            );
+            assert_eq!(trip.user_location(), Some(fix));
+            assert_eq!(trip.deviation(), Some(RouteDeviation::NoDeviation));
+            assert_eq!(*detector.0.lock().unwrap(), vec![(start, 2), (fix, 2)]);
+        }
+    }
+
+    #[test]
+    fn step_deviation_automatic_multi_step_and_implicit_complete() {
+        use crate::deviation_detection::RouteDeviationTracking;
+        use crate::navigation_controller::step_advance::conditions::{
+            DeviationCalculationPolicy, DistanceFromStepCondition,
+        };
+        use crate::navigation_controller::test_helpers::{
+            gen_dummy_route_step, gen_route_from_steps,
+        };
+        use crate::test_utils::make_user_location;
+        use geo::coord;
+        let route = gen_route_from_steps(vec![
+            gen_dummy_route_step(0.0, 0.0, 0.001, 0.0),
+            gen_dummy_route_step(0.001, 0.0, 0.002, 0.0),
+            gen_dummy_route_step(0.002, 0.0, 0.003, 0.0),
+        ]);
+        let mut config =
+            get_test_navigation_controller_config(Arc::new(DistanceFromStepCondition {
+                distance: 35,
+                minimum_horizontal_accuracy: 20,
+                calculation_policy: DeviationCalculationPolicy::WhileOnRoute,
+            }));
+        config.arrival_step_advance_condition = Arc::new(DistanceToEndOfStepCondition {
+            distance: 10,
+            minimum_horizontal_accuracy: 20,
+        });
+        let tracking = RouteDeviationTracking::StaticThreshold {
+            minimum_horizontal_accuracy: 20,
+            max_acceptable_deviation: 30.0,
+        };
+        config.route_deviation_tracking = tracking.clone();
+        let controller = NavigationController::new(route.clone(), config);
+        let initial =
+            controller.get_initial_state(make_user_location(coord!(x: 0.0005, y: 0.0), 5.0));
+        let next = controller
+            .update_user_location(make_user_location(coord!(x: 0.0015, y: 0.0), 5.0), initial);
+        let trip = next.trip_state();
+        assert_eq!(
+            trip.current_step().unwrap().geometry,
+            route.steps[1].geometry
+        );
+        assert_eq!(
+            trip.deviation(),
+            Some(tracking.check_route_deviation(&route, &trip))
+        );
+        let last = controller
+            .update_user_location(make_user_location(coord!(x: 0.002, y: 0.0), 5.0), next);
+        let trip = last.trip_state();
+        assert_eq!(
+            trip.current_step().unwrap().geometry,
+            route.steps[2].geometry
+        );
+        assert_eq!(
+            trip.deviation(),
+            Some(tracking.check_route_deviation(&route, &trip))
+        );
+        let end = make_user_location(coord!(x: 0.003, y: 0.0), 5.0);
+        let done = controller.update_user_location(end, last);
+        assert!(
+            matches!(done.trip_state(), TripState::Complete { user_location, .. } if user_location == end)
         );
     }
 
