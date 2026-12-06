@@ -1,0 +1,82 @@
+name: Ferrostar 967 exact Kotlin baseline
+on:
+  push:
+    branches: [experiment/ferrostar-967-kotlin-red]
+    paths: [.github/workflows/ferrostar-967-kotlin-red.yml]
+permissions:
+  contents: read
+jobs:
+  projection:
+    if: github.repository == 'tajmaker/ferrostar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Check out pinned public upstream
+        uses: actions/checkout@v6
+        with:
+          repository: stadiamaps/ferrostar
+          ref: 689d77d25b7266f007b367f25bc6fa1252b77ef0
+          path: source
+          persist-credentials: false
+      - name: Compile exact projection and verify the expected baseline failure
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '689d77d25b7266f007b367f25bc6fa1252b77ef0'
+          SOURCE_FILE='android/ui-maplibre/src/main/java/com/stadiamaps/ferrostar/maplibreui/runtime/DisplayedNavigationLocation.kt'
+          test "$(git hash-object "$SOURCE_FILE")" = '0ba078be88cc44800de51944520b2a56f3df60fd'
+          printf 'Upstream source: %s, projection blob: %s\n' "$(git rev-parse HEAD)" "$(git hash-object "$SOURCE_FILE")"
+          kotlinc -version
+          python3 - "$SOURCE_FILE" "$RUNNER_TEMP/ProjectionProbe.kt" <<'PY'
+          from pathlib import Path
+          import sys
+          original=Path(sys.argv[1]).read_text()
+          def segment(first,last):
+              a = original.index(first)
+              return original[a:original.index(last,a)]
+          kernel = segment('private class RoutePolyline(', 'private val DoubleToVector')
+          constants = segment('private const val DISPLAY_BEARING_LOOKBACK_METERS', '@Composable')
+          clamp = 'max(animatedProgress.value, targetProjection.progressMeters)'
+          assert original.count(clamp) == 1
+          shim = 'import kotlin.math.*\nprivate data class Position(val longitude: Double, val latitude: Double)\nprivate data class GeographicCoordinate(val lat: Double, val lng: Double)\n'
+          probe = '''
+          private fun observed(route: RoutePolyline, fixes: List<Position>): Pair<List<Int>, List<Int>> {
+              var shown = 0.0
+              val target = mutableListOf<Int>()
+              val display = mutableListOf<Int>()
+              for (fix in fixes) {
+                  val animatedProgress = object { val value = shown }
+                  val targetProjection = route.project(fix)
+                  shown = __CLAMP__
+                  target += targetProjection.progressMeters.roundToInt()
+                  display += shown.roundToInt()
+              }
+              return target to display
+          }
+          fun main() {
+              val a = Position(0.0, 0.0)
+              val middle = Position(0.0005, 0.0)
+              val b = Position(0.001, 0.0)
+              val c = Position(0.002, 0.0)
+              fun route(vararg points: Position) = RoutePolyline(points.map { GeographicCoordinate(it.latitude, it.longitude) })
+              val control = observed(route(a, b, c), listOf(a, b, Position(0.0015, 0.0), c))
+              check(control.second == listOf(0, 111, 167, 223)) { "One-way control was ${control.second}" }
+              println("ONE_WAY_CONTROL_PASS display=${control.second}")
+              val retraced = observed(route(a, b, a), listOf(a, middle, b, middle, a))
+              println("OUT_AND_BACK target=${retraced.first} display=${retraced.second}")
+              val expected = listOf(0, 56, 111, 167, 223)
+              check(retraced.first == listOf(0, 56, 111, 56, 0) && retraced.second == listOf(0, 56, 111, 111, 111)) {
+                  "Expected the specific frozen-display baseline; got $retraced"
+              }
+              check(retraced.second != expected)
+              println("EXPECTED_BASELINE_RED reproduced; monotonic traversal should be $expected")
+          }
+          '''.replace('__CLAMP__', clamp)
+          geometry_helpers = original[original.index('private fun interpolateCoordinate'):]
+          Path(sys.argv[2]).write_text(shim + constants + kernel + geometry_helpers + probe)
+          PY
+          kotlinc "$RUNNER_TEMP/ProjectionProbe.kt" -include-runtime -d "$RUNNER_TEMP/ProjectionProbe.jar"
+          java -jar "$RUNNER_TEMP/ProjectionProbe.jar" | tee "$RUNNER_TEMP/ferrostar-967-kotlin-red.log"
+          grep -F 'ONE_WAY_CONTROL_PASS' "$RUNNER_TEMP/ferrostar-967-kotlin-red.log"
+          grep -F 'EXPECTED_BASELINE_RED' "$RUNNER_TEMP/ferrostar-967-kotlin-red.log"
