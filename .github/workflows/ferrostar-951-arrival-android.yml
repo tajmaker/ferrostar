@@ -1,0 +1,275 @@
+# Isolated test-only verification for Ferrostar #951.
+name: Ferrostar 951 isolated Android validation
+on:
+  push:
+    branches: [experiment/ferrostar-951-arrival-android]
+    paths: [.github/workflows/ferrostar-951-arrival-android.yml]
+permissions:
+  contents: read
+jobs:
+  android-951:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: stadiamaps/ferrostar
+          ref: 6cc78d606060170af4bbe615aeabfd619eaeff40
+          submodules: true
+          persist-credentials: false
+      - name: Verify base and apply test-only patch
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 6cc78d606060170af4bbe615aeabfd619eaeff40
+          cat > /tmp/ferrostar-951.patch <<'PATCH'
+          diff --git a/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt b/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt
+          index 7a073728a026b1ea4063a3ca443c3b9076fe8a28..3655fa8b033a043acf9a427f475a3c28d3633c2b 100644
+          --- a/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt
+          +++ b/android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt
+          @@ -1,7 +1,10 @@
+           package com.stadiamaps.ferrostar.core
+           
+          +import android.location.Location
+           import com.stadiamaps.ferrostar.core.http.OkHttpClientProvider.Companion.toOkHttpClientProvider
+          +import com.stadiamaps.ferrostar.core.location.NavigationLocationProviding
+           import com.stadiamaps.ferrostar.core.location.SimulatedLocationProvider
+          +import com.stadiamaps.ferrostar.core.location.toAndroidLocation
+           import com.stadiamaps.ferrostar.core.service.ForegroundServiceManager
+           import io.mockk.every
+           import io.mockk.justRun
+          @@ -10,7 +13,16 @@ import io.mockk.slot
+           import io.mockk.verify
+           import io.mockk.verifyOrder
+           import java.time.Instant
+          +import java.util.concurrent.atomic.AtomicReference
+          +import kotlinx.coroutines.CompletableDeferred
+          +import kotlinx.coroutines.Job
+          +import kotlinx.coroutines.currentCoroutineContext
+          +import kotlinx.coroutines.flow.MutableSharedFlow
+          +import kotlinx.coroutines.flow.first
+          +import kotlinx.coroutines.job
+          +import kotlinx.coroutines.runBlocking
+           import kotlinx.coroutines.test.runTest
+          +import kotlinx.coroutines.withTimeout
+           import okhttp3.OkHttpClient
+           import okhttp3.ResponseBody.Companion.toResponseBody
+           import okhttp3.mock.MediaTypes
+          @@ -511,6 +523,158 @@ class FerrostarCoreTest {
+               //        assert(processor.called)
+             }
+           
+          +  @Test
+          +  fun lateRerouteDoesNotRestartCompletedTrip() = runBlocking {
+          +    verifyLateReroute(RerouteScenario.ARRIVE)
+          +  }
+          +
+          +  @Test
+          +  fun lateRerouteDoesNotRestartStoppedTrip() = runBlocking {
+          +    verifyLateReroute(RerouteScenario.STOP)
+          +  }
+          +
+          +  @Test
+          +  fun rerouteReplacesRouteWhileStillNavigating() = runBlocking {
+          +    verifyLateReroute(RerouteScenario.KEEP_NAVIGATING)
+          +  }
+          +
+          +  private enum class RerouteScenario {
+          +    ARRIVE,
+          +    STOP,
+          +    KEEP_NAVIGATING,
+          +  }
+          +
+          +  private suspend fun verifyLateReroute(scenario: RerouteScenario) {
+          +    val rerouteGeometry =
+          +        listOf(mockGeom.first(), GeographicCoordinate(0.5, 0.25), mockGeom.last())
+          +    val reroute =
+          +        mockRoute.copy(
+          +            geometry = rerouteGeometry,
+          +            steps = mockRoute.steps.map { it.copy(geometry = rerouteGeometry) },
+          +        )
+          +    val requestStarted = CompletableDeferred<Job>()
+          +    val routeResponse = CompletableDeferred<List<Route>>()
+          +    val updates = MutableSharedFlow<Location>(replay = 1)
+          +    val locationProvider =
+          +        object : NavigationLocationProviding {
+          +          override suspend fun lastLocation(): Location? = null
+          +
+          +          override fun locationUpdates(intervalMillis: Long) = updates
+          +        }
+          +    val service = MockForegroundNotificationManager()
+          +    val config =
+          +        NavigationControllerConfig(
+          +            WaypointAdvanceMode.WaypointWithinRange(100.0),
+          +            stepAdvanceManual(),
+          +            stepAdvanceDistanceToEndOfStep(16u, 32u),
+          +            RouteDeviationTracking.Custom(
+          +                detector =
+          +                    object : RouteDeviationDetector {
+          +                      override fun checkRouteDeviation(
+          +                          route: Route,
+          +                          tripState: TripState,
+          +                      ): RouteDeviation =
+          +                          RouteDeviation.Deviation(DeviationKind.CompletelyOffRoute(42.0))
+          +                    },
+          +            ),
+          +            CourseFiltering.RAW,
+          +        )
+          +    val core =
+          +        FerrostarCore(
+          +            customRouteProvider =
+          +                CustomRouteProvider { _, _ ->
+          +                  requestStarted.complete(currentCoroutineContext().job)
+          +                  routeResponse.await()
+          +                },
+          +            httpClient = OkHttpClient().toOkHttpClientProvider(),
+          +            locationProvider = locationProvider,
+          +            foregroundServiceManager = service,
+          +            navigationControllerConfig = config,
+          +        )
+          +    val saved = AtomicReference<ByteArray?>()
+          +    val cache =
+          +        object : NavigationCache {
+          +          override fun save(record: ByteArray) {
+          +            saved.set(record)
+          +          }
+          +
+          +          override fun load(): ByteArray? = saved.get()
+          +
+          +          override fun delete() {
+          +            saved.set(null)
+          +          }
+          +        }
+          +    val cachingConfig = NavigationCachingConfig(cacheIntervalSeconds = 0, maxAgeSeconds = 3600)
+          +    core.sessionBuilder.withCaching(cachingConfig, cache)
+          +
+          +    try {
+          +      core.startNavigation(mockRoute, config)
+          +      // startNavigation calls stopNavigation before starting its own session.
+          +      service.stopCalled = false
+          +      val recalculationJob = withTimeout(10_000) { requestStarted.await() }
+          +      withTimeout(10_000) { updates.subscriptionCount.first { it == 1 } }
+          +      assertTrue(core.state.value.isNavigating())
+          +      assertTrue(core.isCalculatingNewRoute)
+          +
+          +      when (scenario) {
+          +        RerouteScenario.ARRIVE -> {
+          +          updates.emit(
+          +              UserLocation(mockGeom.last(), 1.0, null, Instant.now(), null).toAndroidLocation()
+          +          )
+          +          // The public state must show completion before the pending response is released.
+          +          withTimeout(10_000) { core.state.first { it.tripState is TripState.Complete } }
+          +          assertFalse(service.stopCalled)
+          +          assertEquals(1, updates.subscriptionCount.value)
+          +        }
+          +
+          +        RerouteScenario.STOP -> {
+          +          core.stopNavigation()
+          +          assertTrue(core.state.value.tripState is TripState.Idle)
+          +          withTimeout(10_000) { updates.subscriptionCount.first { it == 0 } }
+          +          assertTrue(service.stopCalled)
+          +        }
+          +
+          +        RerouteScenario.KEEP_NAVIGATING -> {
+          +          assertTrue(core.state.value.isNavigating())
+          +        }
+          +      }
+          +
+          +      val stateBeforeResponse = core.state.value
+          +      val cachedBeforeResponse = checkNotNull(saved.get())
+          +      assertTrue(core.isCalculatingNewRoute)
+          +
+          +      // The same distinct, non-empty response drives the positive control and both terminal
+          +      // scenarios. An empty response would not exercise automatic route replacement.
+          +      routeResponse.complete(listOf(reroute))
+          +
+          +      // CustomRouteProvider.getRoutes runs within the core's recalculation coroutine.
+          +      // Join that exact Job rather than polling the unsynchronized recalculation flag.
+          +      withTimeout(10_000) { recalculationJob.join() }
+          +      assertFalse(core.isCalculatingNewRoute)
+          +
+          +      if (scenario == RerouteScenario.KEEP_NAVIGATING) {
+          +        assertTrue(core.state.value.isNavigating())
+          +        assertEquals(rerouteGeometry, core.state.value.routeGeometry)
+          +        assertFalse(cachedBeforeResponse.contentEquals(checkNotNull(saved.get())))
+          +      } else {
+          +        assertEquals(stateBeforeResponse.tripState, core.state.value.tripState)
+          +        assertEquals(stateBeforeResponse.routeGeometry, core.state.value.routeGeometry)
+          +        assertFalse(core.state.value.isNavigating())
+          +        // Automatic location updates cache only when elapsed > interval, even for interval 0.
+          +        // A Complete snapshot is therefore not guaranteed at this instant. Assert instead that
+          +        // the late response itself did not overwrite or delete the snapshot that was present.
+          +        assertTrue(cachedBeforeResponse.contentEquals(checkNotNull(saved.get())))
+          +        if (scenario == RerouteScenario.ARRIVE) {
+          +          assertFalse(service.stopCalled)
+          +          assertEquals(1, updates.subscriptionCount.value)
+          +        }
+          +      }
+          +    } finally {
+          +      routeResponse.complete(emptyList())
+          +      core.stopNavigation()
+          +    }
+          +  }
+          +
+             // NOTE: This test mirrors the Kotlin code sample in guide/src/session-recording.md.
+             // If the recording API surface changes here, update the guide accordingly and
+             // re-run `mdbook build` from `guide/`.
+          PATCH
+          echo '7bd25cfc6c9eade2b4a566cc6b1cc0e14b2d7775ff4ba5917b66efa80a1e8fa1  /tmp/ferrostar-951.patch' | sha256sum -c -
+          git apply --check /tmp/ferrostar-951.patch
+          git apply /tmp/ferrostar-951.patch
+          git diff --check
+          test "$(git diff --name-only)" = android/core/src/androidTest/java/com/stadiamaps/ferrostar/core/FerrostarCoreTest.kt
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: gradle
+      - name: Prepare Android build
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          echo 'stadiaApiKey=' > local.properties
+          cargo install cargo-ndk
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run only the three #951 instrumentation cases
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          avd-name: ubuntu-latest-x86_64-aosp-atd-30
+          arch: x86_64
+          target: aosp_atd
+          script: >-
+            cd android && ./gradlew :core:connectedDebugAndroidTest
+            '-Pandroid.testInstrumentationRunnerArguments.class=com.stadiamaps.ferrostar.core.FerrostarCoreTest#lateRerouteDoesNotRestartCompletedTrip,com.stadiamaps.ferrostar.core.FerrostarCoreTest#lateRerouteDoesNotRestartStoppedTrip,com.stadiamaps.ferrostar.core.FerrostarCoreTest#rerouteReplacesRouteWhileStillNavigating'
+      - name: Verify all three selected cases actually ran
+        run: |
+          python3 - <<'PYXML'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          expected = {
+              'lateRerouteDoesNotRestartCompletedTrip',
+              'lateRerouteDoesNotRestartStoppedTrip',
+              'rerouteReplacesRouteWhileStillNavigating',
+          }
+          seen = []
+          for file in Path('android/core/build/outputs/androidTest-results').rglob('*.xml'):
+              for case in ET.parse(file).iter('testcase'):
+                  name = case.get('name')
+                  assert name in expected, f'Unexpected test: {name}'
+                  assert not any(case.find(tag) is not None for tag in ('failure','error','skipped')), name
+                  seen.append(name)
+          assert set(seen) == expected and len(seen) == len(expected), seen
+          print('All three selected cases passed:', seen)
+          PYXML
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ferrostar-951-targeted-android
+          path: |
+            android/core/build/outputs/androidTest-results
+            android/core/build/reports/androidTests
+          retention-days: 5
